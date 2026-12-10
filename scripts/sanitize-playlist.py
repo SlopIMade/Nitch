@@ -10,8 +10,12 @@ Removes:
   - URLs (segments, prefetch, tracking)
   - session IDs and other tracking fields
 
-Usage: sanitize-playlist.py IN.m3u8 OUT.m3u8
+Usage: sanitize-playlist.py [--by-url] IN.m3u8 OUT.m3u8
+
+--by-url names segments by a hash of their URL instead of their sequence number, so a segment
+that two sessions list (primary and backup) keeps one name in both fixtures.
 """
+import hashlib
 import re
 import sys
 
@@ -27,10 +31,12 @@ ATTR = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)')
 
 def daterange(value: str) -> str:
     attrs = [(k, v.strip('"')) for k, v in ATTR.findall(value) if k in KEEP]
+    # Some IDs are serving or session IDs (`twitch-assignment`): keep only that there was one.
+    attrs = [(k, "id" if k == "ID" and re.fullmatch(r"[0-9a-f]{16,}", v) else v) for k, v in attrs]
     return ",".join(f"{k}={v}" if k in UNQUOTED else f'{k}="{v}"' for k, v in attrs)
 
 
-def main(src: str, dst: str) -> None:
+def main(src: str, dst: str, by_url: bool = False) -> None:
     lines = open(src, encoding="utf-8").read().splitlines()
     seq = next(int(l.split(":")[1]) for l in lines if l.startswith("#EXT-X-MEDIA-SEQUENCE:"))
     out, prefetch = [], 0
@@ -44,7 +50,8 @@ def main(src: str, dst: str) -> None:
             out.append(f"#EXT-X-TWITCH-PREFETCH:https://cdn.example/prefetch-{prefetch}.ts")
             prefetch += 1
         elif line and not line.startswith("#"):
-            out.append(f"https://cdn.example/seg-{seq}.ts")
+            name = hashlib.sha256(line.split("?")[0].encode()).hexdigest()[:12] if by_url else seq
+            out.append(f"https://cdn.example/seg-{name}.ts")
             seq += 1
         else:
             out.append(line)
@@ -52,4 +59,5 @@ def main(src: str, dst: str) -> None:
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2])
+    args = [a for a in sys.argv[1:] if a != "--by-url"]
+    main(args[0], args[1], by_url="--by-url" in sys.argv[1:])

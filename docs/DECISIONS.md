@@ -445,3 +445,55 @@ Warm sessions (D35) stay: they give followed channels full quality from the star
   and turns that person's earlier messages into "message deleted"; a deletion does that to one
   message; a clear to everything before it. Off with "Timeouts & bans" (then the messages stay
   as they were).
+
+### D38 — Ads on every source: tiles restart after a break; sessions aligned by a common segment
+*2026-12-10*
+
+Multiview tiles flickered on and off and, the longer a multiview ran, more of them stayed black or
+showed "Waiting for the stream…". Measured on the home server and with a local reproduction:
+
+- **Every backup has the ad too.** At a midroll all five backups were new sessions (media sequence
+  0) running their own ad, at the same moment as the primary: a backup session that isn't polled
+  starts over with an ad when it's fetched again. So in a tile nothing fills the break, and its
+  playlist pauses for the whole break (D22). That used to be rare.
+- **A paused tile replays and then stays black.** `fallbacksrc` restarts a tile after a few
+  seconds without data; the new demuxer starts two segments before the end of the playlist, so
+  during the break it replayed the last seconds before the ad again and again (the flicker).
+  After the break it started just before the gap, the timestamps jumped by the whole break, and
+  the tile stayed black about that long again. Simulated (30 s unfilled every 2 minutes):
+  black from the break's start until ~35 s after it ended, with two short replays.
+- **Sessions disagree on `PROGRAM-DATE-TIME`.** After one break, the primary and a backup listed
+  the same segments (same URLs) 2.15 s apart. On the home server, segments with the same media
+  timestamps were labeled 0.02–1.35 s differently by its hour-old sessions and by a fresh one;
+  fresh sessions agree with each other. A session's labels shift at its ad breaks. Matching by
+  time therefore spliced the wrong segment in at the end of a break (one twice, or one skipped),
+  without a discontinuity.
+- **A tile that falls behind never recovers.** Hours in, two tiles on the home server went black
+  for about a second in every three, with no ad running, while `fallbacksrc` reported "running"
+  throughout. Their picture was 2–4 s behind the healthy tile (the streams showed a race timer).
+  Every duplicated segment puts more media into a tile's playlist than time passes. That eats
+  the 4 s margin the tile starts with, until the start of every segment arrives too late and
+  the compositor drops it. Data keeps flowing, so nothing restarts the tile.
+
+Changes, all in `nitch-hls::timeline`:
+- **Without slates (tiles), the playlist is empty while the timeline is more than 6 s behind the
+  primary's edge**, so a restarted demuxer has nothing to replay, and **after a pause of 4 s or
+  more it starts with the first segment after the pause**: a demuxer that restarts begins there,
+  at the usual distance from the edge, with fresh timestamps; one that waited simply continues.
+  Measured in the simulation: tiles black (with the client's "Ad break" state) during the break,
+  live again 4 s after their playlist resumed, no replays. With real ads (same four channels):
+  before, a 70 s break left a tile black for ~95 s with one replay in between; after, a 31 s
+  break left it black for ~32 s, without a replay.
+- **A backup is aligned by a segment it lists with the primary** (same URL): the offset between
+  the two sessions' labels shifts the backup's segments into the primary's time, and a segment
+  the timeline already has is never taken twice. Without a common segment the last known offset
+  holds.
+- **Every switch between sessions is a discontinuity** (primary ↔ backup, backup ↔ backup), so
+  players re-sync where an offset is unknown. Replaces "discontinuities only around slates"
+  (D19); the swap is no longer guaranteed seamless (D20).
+- **Back to the primary never with a segment that overlaps the last one.** Before, it took one
+  that started up to half a segment early. If the primary's segment at that point started
+  earlier, the timeline waits for its next one and skips a moment instead.
+
+Not changed: backups are still fetched only during ads. Keeping them polled (so they don't start
+over with an ad) may let them fill midrolls again; whether Twitch then spares them is unmeasured.

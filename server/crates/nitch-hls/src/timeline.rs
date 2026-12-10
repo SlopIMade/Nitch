@@ -1,15 +1,21 @@
 //! The output timeline of a single-view play session (M3, D15).
 //!
 //! Every live segment is identified by its `PROGRAM-DATE-TIME`, which is the same in every
-//! rendition and in the backup player type (S2). The timeline is shared by all renditions of a
-//! session and numbers entries in time order, so quality switches stay aligned. For each stretch
-//! of time it takes, in this order:
+//! rendition of a session. The timeline is shared by all renditions of a session and numbers
+//! entries in time order, so quality switches stay aligned. For each stretch of time it takes, in
+//! this order:
 //! 1. the primary playlist's live segment,
 //! 2. during an ad, the first backup (in priority order) that has the live segment at that time.
-//!    It's byte-identical, so the swap is seamless and needs no discontinuity. Every backup is
-//!    its own Twitch session with its own ad schedule, so more backups mean fewer slates,
+//!    Every backup is its own Twitch session with its own ad schedule, so more backups mean fewer
+//!    slates,
 //! 3. only if every source is in an ad: a slate segment of the usual length, once it's certain
 //!    no live segment will come.
+//!
+//! Since December 2026 a session's timestamps shift at every ad break it plays (the ads' length
+//! differs from the live time they replace), so two sessions label the same segment differently,
+//! by seconds after a few breaks. A backup is therefore aligned by a segment both list (same URI),
+//! and every switch between sessions is a discontinuity: where no common segment shows the
+//! offset, the content can jump by that much.
 //!
 //! Ad segments never reach the output, and the timeline never has a hole (S2).
 
@@ -34,6 +40,13 @@ const GRACE_MS: i64 = 4000;
 /// timestamps. Too little only means slates run a bit ahead and the first live seconds after the
 /// break are skipped.
 const LIVE_LAG_MS: i64 = 6000;
+/// Without slates (multiview tiles): after a pause in the live content at least this long, the
+/// playlist starts again with the first segment after it (see [`Timeline::render`]).
+const PAUSE_MS: i64 = (TILE_HOLD_BACK * 1000.0) as i64;
+/// Without slates: no source has had live content for this long behind the primary's edge, so
+/// the playlist is left empty until there is (see [`Timeline::render`]). By then the tile's
+/// demuxer has fetched every segment the playlist had.
+const STALL_MS: i64 = 6000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Origin {
@@ -53,6 +66,8 @@ struct Entry {
     substitute: bool,
     /// `EXT-X-DISCONTINUITY` before this entry.
     disc: bool,
+    /// The first live content after a pause (no slates): the tile's playlist starts here.
+    fresh: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +109,12 @@ pub struct Timeline {
     /// pauses and continues with the next live segment (multiview tiles: fallbacksrc retimes
     /// a stalled input, and slate timestamps confused the tile's timeline).
     slates: bool,
+    /// Per backup (index as in [`Timeline::update`]): how much later the primary labels the same
+    /// segment, learned from a segment both list.
+    offsets: HashMap<usize, i64>,
+    /// Without slates: no source has live content and the primary has moved on (an ad nobody
+    /// can fill); the playlist is left empty meanwhile.
+    stalled: bool,
 }
 
 fn ms(seconds: f64) -> i64 {
@@ -120,6 +141,8 @@ impl Timeline {
             sources: HashMap::new(),
             fmp4: Default::default(),
             slates,
+            offsets: HashMap::new(),
+            stalled: false,
         }
     }
 
@@ -151,11 +174,19 @@ impl Timeline {
                 self.nominal = s.duration;
             }
         }
+        // Segments the timeline already knows, by URI: a backup listing one of them shows how
+        // much later the primary labels its segments (sessions drift apart at every ad break).
+        // Without such a segment the last known offset holds, or none.
+        let known: HashMap<String, i64> = sources.iter().map(|(&pdt, s)| (s.uri.clone(), pdt)).collect();
         // Earlier backups win: a time already covered (by the primary or a better backup) is skipped.
         for (index, backup) in backups.iter().enumerate() {
             let Some(backup) = backup else { continue };
-            for s in backup.segments.iter().filter(|s| !s.ad) {
-                let Some(pdt) = s.pdt else { continue };
+            if let Some(offset) = backup.segments.iter().find_map(|s| Some(known.get(&s.uri)? - s.pdt?)) {
+                self.offsets.insert(index, offset);
+            }
+            let offset = self.offsets.get(&index).copied().unwrap_or(0);
+            for s in backup.segments.iter().filter(|s| !s.ad && !known.contains_key(&s.uri)) {
+                let Some(pdt) = s.pdt.map(|p| p + offset) else { continue };
                 if live.range(pdt - TOLERANCE_MS..=pdt + TOLERANCE_MS).next().is_some() {
                     continue;
                 }
@@ -170,32 +201,41 @@ impl Timeline {
         // Only while the primary is in an ad: otherwise its own edge is the truth, however far
         // behind the wall clock it is.
         let in_ad = primary.segments.last().is_some_and(|s| s.ad);
+        let primary_edge = edge;
         let edge = match now {
             Some(now) if in_ad => edge.max(now - LIVE_LAG_MS),
             _ => edge,
         };
-        self.advance(&live, start, edge);
+        self.advance(&live, start, edge, !in_ad);
+        // Without slates, an ad nobody can fill leaves the timeline behind the primary.
+        self.stalled = !self.slates && self.end().is_some_and(|end| primary_edge - end > STALL_MS);
         self.prune();
     }
 
-    fn advance(&mut self, live: &BTreeMap<i64, Candidate>, start: i64, edge: i64) {
+    /// `primary_live`: the primary's newest segment is live (it isn't in an ad).
+    fn advance(&mut self, live: &BTreeMap<i64, Candidate>, start: i64, edge: i64, primary_live: bool) {
         let mut end = self.entries.back().map_or(start, |e| e.start + ms(e.duration));
         loop {
-            // Back to the primary as soon as it has live content here again. A backup (the 360p
-            // substitute especially) can run on a time grid half a second off; following it,
-            // every primary segment started "too early" and was skipped until the backups were
-            // no longer fetched, ~30 s after the ad. The discontinuity covers the small jump.
+            // Back to the primary as soon as it has live content here again; the discontinuity
+            // (another session) covers the small jump. Never with a segment that starts before
+            // `end`, though: overlapping content adds more media than time passes, and a tile
+            // near the live edge falls behind for good (it lost its margin, then the start of
+            // every segment came too late and the tile flickered). Skipping a moment is harmless.
             if self.last_origin().is_some_and(|o| matches!(o, Origin::Backup(_))) {
-                let back = live
-                    .range(end - ms(self.nominal) / 2..end + ms(self.nominal))
-                    .find(|(_, c)| c.origin == Origin::Primary)
-                    .map(|(&pdt, c)| (pdt, c.duration));
-                if let Some((pdt, duration)) = back {
-                    // Same rule as taking a segment normally: within half a segment is drift.
-                    let off_grid = (pdt - end).abs() >= ms(self.nominal) / 2;
-                    self.push(pdt, duration, Origin::Primary, off_grid, false);
+                let primary = |from: i64, to: i64| {
+                    live.range(from..to).find(|(_, c)| c.origin == Origin::Primary).map(|(&pdt, c)| (pdt, c.duration))
+                };
+                if let Some((pdt, duration)) = primary(end - TOLERANCE_MS, end + ms(self.nominal)) {
+                    self.push(pdt, duration, Origin::Primary, false, false);
                     end = pdt + ms(duration);
                     continue;
+                }
+                // The primary is live again, but its segment here started earlier. A backup on a
+                // grid half a second off always has its next segment out first, so taking it
+                // would never end (that's how the primary got skipped until the backups were no
+                // longer fetched, ~30 s after the ad). Wait for the primary's next one instead.
+                if primary_live && primary(end - ms(self.nominal) / 2, end - TOLERANCE_MS).is_some() {
+                    break;
                 }
             }
             let next = live.range(end - TOLERANCE_MS..).next();
@@ -206,9 +246,14 @@ impl Timeline {
                     self.push_live(pdt, c);
                     end = pdt + ms(c.duration);
                 }
-                // Without slates: skip the gap and continue with the next live segment.
+                // Without slates: skip the gap and continue with the next live segment. After a
+                // pause the tile's playlist starts again here (see `render`).
                 Some((&pdt, c)) if !self.slates => {
+                    let pause = pdt - end >= PAUSE_MS;
                     self.push_live(pdt, c);
+                    if let Some(e) = self.entries.back_mut() {
+                        e.fresh = pause;
+                    }
                     end = pdt + ms(c.duration);
                 }
                 // After a slate (or at the start), live content starts less than a slate from
@@ -244,10 +289,13 @@ impl Timeline {
         let prev_slate = prev.is_some_and(|e| e.origin == Origin::Slate);
         // A switch to or from a substitute rendition changes resolution and init segment.
         let rendition_change = prev.is_some_and(|e| e.origin != Origin::Slate && e.substitute != substitute);
+        // Another session (primary and backup, or two backups): the same transcode, but where its
+        // offset isn't known the content can jump by it.
+        let other_session = prev.is_some_and(|e| e.origin != Origin::Slate && origin != Origin::Slate && e.origin != origin);
         // Each slate segment restarts its timestamps, so it needs a discontinuity, and so does
-        // the first live segment after one. Primary and backup are the same transcode: no need.
-        let disc = !self.entries.is_empty() && (origin == Origin::Slate || prev_slate || genuine_disc || rendition_change);
-        self.entries.push_back(Entry { seq: self.next_seq, start, duration, origin, substitute, disc });
+        // the first live segment after one.
+        let disc = !self.entries.is_empty() && (origin == Origin::Slate || prev_slate || genuine_disc || rendition_change || other_session);
+        self.entries.push_back(Entry { seq: self.next_seq, start, duration, origin, substitute, disc, fresh: false });
         self.next_seq += 1;
     }
 
@@ -298,7 +346,19 @@ impl Timeline {
         let empty = BTreeMap::new();
         let sources = self.sources.get(&rendition).unwrap_or(&empty);
         let fmp4 = self.fmp4.contains(&rendition) || sources.values().any(|s| s.map.is_some());
-        let from = self.entries.len().saturating_sub(WINDOW);
+        let mut from = self.entries.len().saturating_sub(WINDOW);
+        if !self.slates {
+            // A tile's demuxer that restarts (fallbacksrc restarts it after a few seconds without
+            // data) begins two segments before the end of the playlist. During an ad nobody could
+            // fill, it replayed the seconds before the ad again and again; after it, it began just
+            // before the gap, its timestamps jumped by the whole break, and the tile stayed black
+            // that long. So the playlist is empty while nothing comes, and starts again after it.
+            from = if self.stalled {
+                self.entries.len()
+            } else {
+                self.entries.iter().rposition(|e| e.fresh).map_or(from, |fresh| from.max(fresh))
+            };
+        }
         let disc_seq = self.pruned_disc + self.entries.iter().take(from).filter(|e| e.disc).count() as u64;
 
         let mut body = String::new();

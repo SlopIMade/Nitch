@@ -144,7 +144,9 @@ output:
 - **Tile inputs are internal play sessions** (`/hls/{play}/v{n}.m3u8` on our own server), so tiles
   get the same ad handling as single view (backup chain, D20). They run **without slates** (D22):
   a slate's restarting timestamps left a tile black after a preroll, while a paused playlist is
-  simply bridged by `fallbacksrc`.
+  bridged by `fallbacksrc`. While nothing fills an ad (since December 2026 usually the case, D38),
+  the tile's playlist is empty, and after the pause it starts with the first new segment, so a tile
+  that `fallbacksrc` restarted neither replays the seconds before the ad nor waits out the gap.
 - **Rendition per tile:** the smallest one at least as tall as the tile in pixels. A tile that is only
   moved or resized keeps its source (D23), because a new rendition would restart it (~15 s black).
 - **Every audio slot always exists** (silence when empty), so the master playlist never changes while
@@ -274,7 +276,8 @@ which got the fewest video ads in S1.
    (`embed`, `popout`, `autoplay`, `frontpage`). Each is its own Twitch session with its own ad
    schedule. For every stretch of time, the first backup with the live segment at that
    `PROGRAM-DATE-TIME` wins. Those segments are **byte-identical** to the main playlist's (S2), so you
-   see the actual stream, without a visible swap.
+   see the actual stream. Since December 2026 Twitch usually runs the ad on every source at once
+   (D38), so backups fill far less than they used to.
    - In S1, `embed` and `picture-by-picture` had their ads at the same moments, so
      `picture-by-picture` isn't in the chain.
    - A source that doesn't offer a rendition (`autoplay` has only a few) is skipped for it.
@@ -296,15 +299,24 @@ other segment lengths than live content:
 - some channels use 1.985 s live segments
 
 So each play session keeps **one timeline shared by all renditions**:
-- **Entries are keyed by `PROGRAM-DATE-TIME`.** It is identical across renditions and between
-  `site` and `embed` (S2).
+- **Entries are keyed by `PROGRAM-DATE-TIME`.** It is identical across a session's renditions.
+  Between sessions it differs by up to seconds (each session's labels shift at its ad breaks,
+  D38), so a backup's segments are shifted by the offset that a segment both list (same URL)
+  shows, and a segment already taken is never taken twice.
 - **Each stretch of time gets exactly one entry:**
   1. the primary's live segment
   2. else the live segment at the same time from the first backup in the chain that has it
   3. else a slate of the usual segment length, once no live segment can still come: either live
      content resumes later, or the primary has moved ≥ 4 s past it
 - **Our own numbering, the same in every rendition,** keeps quality switches aligned.
-- **Discontinuities only around slates.** Primary and backup are the same transcode.
+- **Discontinuities around slates and at every switch between sessions** (primary ↔ backup),
+  where an unknown offset would make the content jump.
+- **No overlapping entries:** overlapping content would put more media into the playlist than time
+  passes, and a tile near the live edge would fall behind for good. Where only an overlapping
+  segment fits, the timeline skips a moment instead.
+- **Without slates (tiles)** the playlist is empty while no source has live content (more than
+  6 s behind the primary), and after a pause of 4 s or more it starts with the first segment
+  after it.
 - **fMP4 streams get an fMP4 slate with its own `EXT-X-MAP`,** because a map applies to all
   following segments.
 - **Ad status for the client:** `GET /api/play/{id}` reports the break's `from`/`until` in stream

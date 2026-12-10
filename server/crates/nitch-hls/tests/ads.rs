@@ -125,10 +125,29 @@ fn the_primary_takes_over_at_once_after_the_ad() {
         if first_primary.is_none() && tl.last_origin() == Some(Origin::Primary) {
             first_primary = Some(step);
         }
+        assert_no_overlap(&tl.render(0, &SLATES));
     }
     // The primary's first live segment (index 16) is there from step 14 on.
     assert!(first_primary.is_some_and(|s| s <= 15), "took over at step {first_primary:?}");
     assert_eq!(tl.last_origin(), Some(Origin::Primary));
+}
+
+/// No entry starts before the previous one ends (beyond rounding): overlapping content puts more
+/// media into the playlist than time passes, and a tile near the live edge falls behind for good.
+fn assert_no_overlap(out: &str) {
+    let mut prev_end: Option<i64> = None;
+    let mut start = None;
+    for line in out.lines() {
+        if let Some(t) = line.strip_prefix("#EXT-X-PROGRAM-DATE-TIME:") {
+            start = parse_pdt(t);
+        } else if let Some(d) = line.strip_prefix("#EXTINF:") {
+            let (s, d) = (start.unwrap(), (d.split(',').next().unwrap().parse::<f64>().unwrap() * 1000.0).round() as i64);
+            if let Some(p) = prev_end {
+                assert!(s >= p - 150, "overlap of {} ms:\n{out}", p - s);
+            }
+            prev_end = Some(s + d);
+        }
+    }
 }
 
 #[test]
@@ -186,6 +205,20 @@ fn parses_fmp4_init_segments() {
     assert_ne!(pl.segments[0].map, pl.segments[first_ad].map, "ads come with their own init segment");
 }
 
+/// The host of every segment in a rendered playlist, and whether a discontinuity precedes it.
+fn segment_hosts(out: &str) -> Vec<(bool, String)> {
+    let mut disc = false;
+    let mut hosts = Vec::new();
+    for line in out.lines() {
+        if line == "#EXT-X-DISCONTINUITY" {
+            disc = true;
+        } else if let Some(rest) = line.strip_prefix("https://") {
+            hosts.push((std::mem::take(&mut disc), rest.split('/').next().unwrap().to_string()));
+        }
+    }
+    hosts
+}
+
 #[test]
 fn backup_replaces_ads_seamlessly() {
     let mut tl = Timeline::new();
@@ -197,7 +230,12 @@ fn backup_replaces_ads_seamlessly() {
         let out = tl.render(0, &SLATES);
         assert!(!out.contains("Amazon"), "no ad segment in the output");
         assert!(!out.contains("slate"), "backup covers the whole break");
-        assert!(!out.contains("#EXT-X-DISCONTINUITY\n"), "same transcode, no discontinuity needed");
+        // Another session can label the same segment differently (D38): a discontinuity at every
+        // switch between primary and backup, and nowhere else.
+        let hosts = segment_hosts(&out);
+        for w in hosts.windows(2) {
+            assert_eq!(w[1].0, w[0].1 != w[1].1, "discontinuity exactly at a switch:\n{out}");
+        }
         if i == 2 {
             assert!(out.contains("https://backup.example/"), "mid-break the output plays the backup");
         }
@@ -334,6 +372,111 @@ fn without_slates_the_gap_is_skipped() {
     // The break (~60 s) is simply missing from the timeline, which ends live again.
     assert_eq!(tl.last_origin(), Some(Origin::Primary));
     assert!(tl.origins_since(0).get(&Origin::Slate).is_none());
+}
+
+/// A playlist of 2 s segments: (PROGRAM-DATE-TIME, URI, ad).
+fn playlist_of(segments: &[(i64, String, bool)]) -> MediaPlaylist {
+    let mut text = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n".to_string();
+    for (pdt, uri, ad) in segments {
+        let title = if *ad { "Amazon|1" } else { "live" };
+        text += &format!("#EXT-X-PROGRAM-DATE-TIME:{}\n#EXTINF:2.000,{title}\n{uri}\n", format_pdt(*pdt));
+    }
+    parse(&text)
+}
+
+fn segment_uris(out: &str) -> Vec<&str> {
+    out.lines().filter(|l| l.starts_with("https://")).collect()
+}
+
+#[test]
+fn a_backup_is_aligned_by_a_segment_both_list() {
+    // Seen on 2026-12-10: after a few ad breaks, the backup session labels the very same
+    // segments 2.15 s earlier than the primary. The primary goes into an ad after segment 9; the
+    // backup has the live stream throughout.
+    let start = parse_pdt("2026-12-10T20:21:00.000Z").unwrap();
+    let uri = |k: i64| format!("https://cdn.example/s{k}.ts");
+    let primary = playlist_of(&(0..15).map(|k| (start + k * 2000, uri(k), k >= 10)).collect::<Vec<_>>());
+    let backup = playlist_of(&(5..15).map(|k| (start + k * 2000 - 2150, uri(k), false)).collect::<Vec<_>>());
+    let mut tl = Timeline::new();
+    tl.update(0, &primary, &[Some(&backup)]);
+    let out = tl.render(0, &SLATES);
+    // Every segment exactly once, in order: none skipped, none twice.
+    let expected: Vec<String> = (0..15).map(uri).collect();
+    assert_eq!(segment_uris(&out), expected, "{out}");
+    // The backup's segments go where the primary's would have been.
+    assert!(out.contains(&format!("#EXT-X-PROGRAM-DATE-TIME:{}\n#EXTINF:2.000,live\n{}", format_pdt(start + 20_000), uri(10))), "{out}");
+    assert_eq!(out.matches("#EXT-X-DISCONTINUITY\n").count(), 1, "one switch:\n{out}");
+}
+
+/// Recorded 2026-12-10 at the end of a 70 s midroll (sanitized with `--by-url`): the primary
+/// (`site`, an hour old) and a backup (`embed`, a new session that got the same ad) list the very
+/// same segments, but the backup labels them 2.15 s earlier.
+const DRIFT_SITE: &str = include_str!("fixtures/drift-site-ad-end.m3u8");
+const DRIFT_EMBED: &str = include_str!("fixtures/drift-embed-ad-end.m3u8");
+
+#[test]
+fn drifted_sessions_never_put_a_segment_in_twice() {
+    let (site, embed) = (parse(DRIFT_SITE), parse(DRIFT_EMBED));
+    let drift = site.segments.iter().filter(|s| !s.ad).find_map(|s| {
+        let e = embed.segments.iter().find(|e| e.uri == s.uri)?;
+        Some(s.pdt? - e.pdt?)
+    });
+    assert_eq!(drift, Some(2150), "the recording shows the drift");
+    let ads: Vec<&str> = site.segments.iter().chain(&embed.segments).filter(|s| s.ad).map(|s| s.uri.as_str()).collect();
+    for slates in [true, false] {
+        let mut tl = Timeline::with_slates(slates);
+        tl.update(0, &site, &[Some(&embed)]);
+        let out = tl.render(0, &SLATES);
+        let uris = segment_uris(&out);
+        let unique: std::collections::HashSet<&&str> = uris.iter().collect();
+        assert_eq!(unique.len(), uris.len(), "a segment twice (slates: {slates}):\n{out}");
+        assert!(uris.iter().all(|u| !ads.contains(u)), "an ad segment (slates: {slates}):\n{out}");
+        assert_eq!(uris.last(), site.segments.last().map(|s| s.uri.as_str()).as_ref(), "ends live on the primary");
+        // The backup's segments go where the primary would have them (2.15 s later than the
+        // backup says), and for the time the primary has its own segment, the backup's isn't
+        // taken as well.
+        let before = "#EXT-X-PROGRAM-DATE-TIME:2026-12-10T20:22:04.588Z\n#EXTINF:2.000,live\nhttps://cdn.example/seg-7cb8c557eb61.ts";
+        assert!(out.contains(before), "slates: {slates}\n{out}");
+        assert!(!out.contains("seg-5e87a0f4faee"), "slates: {slates}\n{out}");
+    }
+}
+
+#[test]
+fn without_slates_a_long_pause_empties_the_playlist_and_restarts_it_after() {
+    // A tile's playlist through an ad nobody can fill: 15 live segments, a short 2 s ad, more
+    // live, then a 60 s ad, then live again.
+    let start = parse_pdt("2026-12-10T20:00:00.000Z").unwrap();
+    let ad = |k: i64| (15..16).contains(&k) || (25..55).contains(&k);
+    let seg = |k: i64| (start + k * 2000, format!("https://cdn.example/s{k}.ts"), ad(k));
+    let mut tl = Timeline::with_slates(false);
+    let mut rendered = Vec::new();
+    for edge in 15..70 {
+        let first = (edge - 15).max(0);
+        tl.update(0, &playlist_of(&(first..edge).map(seg).collect::<Vec<_>>()), &[]);
+        rendered.push((edge, tl.render(0, &SLATES)));
+    }
+    let at = |edge: i64| &rendered.iter().find(|(e, _)| *e == edge).unwrap().1;
+
+    // The short ad is just skipped: the playlist keeps the seconds before it.
+    let short = at(20);
+    assert!(short.contains("/s14.ts") && short.contains("/s16.ts") && !short.contains("/s15.ts"), "{short}");
+
+    // Early in the long ad the playlist still offers the last live seconds ...
+    assert!(at(27).contains("/s24.ts"), "{}", at(27));
+    // ... but once nothing came for a while it is empty: a restarted demuxer has nothing to
+    // replay. The numbering goes on where the next segment will be.
+    let paused = at(40);
+    assert!(segment_uris(paused).is_empty(), "{paused}");
+    assert_eq!(header(paused, "#EXT-X-MEDIA-SEQUENCE:"), 24, "after 24 live entries (0–14, 16–24)");
+
+    // Live again: the playlist starts with the first segment after the ad, nothing before it.
+    let back = at(56);
+    assert_eq!(segment_uris(back), vec!["https://cdn.example/s55.ts"], "{back}");
+    assert_eq!(header(back, "#EXT-X-MEDIA-SEQUENCE:"), 24);
+    let later = at(69);
+    assert_eq!(segment_uris(later).first(), Some(&"https://cdn.example/s55.ts"), "{later}");
+    assert_eq!(segment_uris(later).len(), 14);
+    assert!(!later.contains("#EXT-X-DISCONTINUITY\n"), "the same session: {later}");
 }
 
 #[test]
